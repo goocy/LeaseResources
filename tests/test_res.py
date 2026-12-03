@@ -89,7 +89,7 @@ sys.path.insert(0, str(CODE))
 
 
 WORLDS = []
-POSIX_ONLY = unittest.skipIf(sys.platform == "win32", "POSIX process groups / sessions; see Running-on.md for the Windows re-test")
+POSIX_ONLY = unittest.skipIf(sys.platform == "win32", "POSIX process groups / sessions; see README.md for the Windows re-test")
 
 
 class Base(unittest.TestCase):
@@ -184,6 +184,14 @@ print("done")
     "fail.py": '''
 print("about to fail")
 raise SystemExit(3)
+''',
+    "bursty.py": '''
+import sys, time
+bursts, silence = int(sys.argv[1]), float(sys.argv[2])
+for i in range(bursts):
+    print("burst", i, flush=True)
+    time.sleep(silence)
+print("done")
 ''',
 }
 
@@ -454,6 +462,10 @@ class World:
         return env
 
     def res(self, machine: str, *args, cwd=None, timeout=60, **env):
+        # A request is made as a Claude session unless the test says otherwise: since 2026-12-03 a lease that names no
+        # requesting session is a program's, and its notices are logged, not mailed. Only the request records it.
+        if args[0] == "request" and "CLAUDE_CODE_SESSION_ID" not in env:
+            env["CLAUDE_CODE_SESSION_ID"] = "test-session"
         run = subprocess.run([PYTHON, "-B", str(RES)] + list(args), capture_output=True, text=True, timeout=timeout,
                              cwd=str(cwd or self.allowed), env=self.env(machine, **env))
         return run
@@ -999,6 +1011,75 @@ class T4Overrun(Base):
         w.stop()
 
 
+class T25QuietNotices(Base):
+    """Notices that woke sessions with nothing to do (review of 2026-11-19 to 12-03): a stall notice is mailed once per
+    lease, and again only after an extension; a lease no Claude session requested (a program's) mails nobody."""
+
+    def test_stall_mailed_once_until_extended(self):
+        w = World("stall-once", {"stall_minutes": 0.1})
+        w.dispatcher("Altiplano")
+        lid = lease_id(w.res("Altiplano", "request", "--need", "cpu=0.5", "--for", "5m", "--desk", "Altiplano:Owner").stdout)
+        w.res("Altiplano", "run", "--lease", lid, "--", PYTHON, str(w.allowed / "bursty.py"), "4", "10")
+        w.wait(lambda: w.mail_matching("looks stalled"), 20, "first stall mail")
+        w.wait(lambda: "stalled again " + lid in w.logtext("Altiplano"), 25, "second stall, logged")
+        self.assertEqual(len(w.mail_matching("looks stalled")), 1, "the second stall must not be mailed")
+        ext = w.res("Altiplano", "extend", lid, "--for", "6m")
+        self.assertEqual(ext.returncode, 0, ext.stdout + ext.stderr)
+        w.wait(lambda: len(w.mail_matching("looks stalled")) == 2, 25, "stall mail after the extension")
+        fin = w.wait(lambda: w.mail_matching("finished"), 40, "completion mail")
+        stalls = [l for l in fin[0]["body"].splitlines() if l.startswith("Stalls:")]
+        measured("T25.stall_mails", len(w.mail_matching("looks stalled")))
+        measured("T25.completion_stall_line", stalls)
+        self.assertEqual(len(w.mail_matching("looks stalled")), 2)
+        self.assertEqual(len(stalls), 1, fin[0]["body"])
+        self.assertIn("4 times, 2 of them as a notice", stalls[0])
+        self.assertEqual(w.lease("Altiplano", lid)["notices"]["stall"]["count"], 4)
+
+    def test_restart_keeps_a_stall(self):
+        """A dispatcher restart (new code arriving) is not log growth: a job stalled before it stays one stall. The stall
+        record is put back in the shape the code before 2026-12-03 wrote, as a lease running at the deploy has it."""
+        w = World("stall-restart", {"stall_minutes": 0.1})
+        disp = w.dispatcher("Altiplano")
+        lid = lease_id(w.res("Altiplano", "request", "--need", "cpu=0.5", "--for", "5m", "--desk", "Altiplano:Owner").stdout)
+        w.res("Altiplano", "run", "--lease", lid, "--", PYTHON, str(w.allowed / "silent.py"), "30")
+        w.wait(lambda: w.mail_matching("looks stalled"), 20, "stall mail")
+        disp.terminate()
+        disp.wait(5)
+        path = w.state("Altiplano", lid + ".json")
+        lease = json.loads(path.read_text(encoding="utf-8"))
+        lease["notices"]["stall"] = {k: lease["notices"]["stall"][k] for k in ("at", "log_bytes")}
+        path.write_text(json.dumps(lease), encoding="utf-8")
+        w.dispatcher("Altiplano")
+        fin = w.wait(lambda: w.mail_matching("finished"), 40, "completion mail")
+        text = w.logtext("Altiplano")
+        measured("T25.restart_stall_line", [l for l in fin[0]["body"].splitlines() if l.startswith("Stalls:")])
+        self.assertEqual(len(w.mail_matching("looks stalled")), 1)
+        self.assertNotIn("stalled again " + lid, text)
+        self.assertIn("Stalls: no output for 6 s or more, 1 time\n", fin[0]["body"])
+        self.assertEqual(w.lease("Altiplano", lid)["notices"]["stall"]["count"], 1)
+
+    def test_program_lease_mails_nobody(self):
+        w = World("program-lease")
+        w.dispatcher("Altiplano")
+        ok = lease_id(w.res("Altiplano", "request", "--need", "cpu=0.5", "--for", "1m", "--desk", "Altiplano:Owner",
+                            CLAUDE_CODE_SESSION_ID="").stdout)
+        run = w.res("Altiplano", "run", "--lease", ok, "--", PYTHON, str(w.allowed / "sleepy.py"), "2")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("mails nobody", run.stdout)
+        bad = lease_id(w.res("Altiplano", "request", "--need", "cpu=0.5", "--for", "1m", "--desk", "Altiplano:Owner",
+                             CLAUDE_CODE_SESSION_ID="").stdout)
+        w.res("Altiplano", "run", "--lease", bad, "--", PYTHON, str(w.allowed / "fail.py"))
+        w.wait(lambda: w.lease("Altiplano", ok).get("state") == "finished" and w.lease("Altiplano", bad).get("state") == "failed",
+               30, "both program leases ended")
+        time.sleep(2)
+        text = w.logtext("Altiplano")
+        measured("T25.program_lease_mails", [m["subject"] for m in w.mails()])
+        self.assertEqual(w.mails(), [])
+        self.assertIn("not mailed, the lease names no requesting session (a program's): Leased job " + ok + " finished", text)
+        self.assertIn("notified: LeaseResources: Leased job " + bad + " failed", text)
+        self.assertNotIn("notified: LeaseResources: Leased job " + ok, text)
+
+
 @POSIX_ONLY
 class T5Survive(Base):
     """R5 as far as possible here: a leased job survives the kill of the shell and process group that started it (what an
@@ -1100,11 +1181,13 @@ class T6CrossMachine(Base):
         req = w.res("Altiplano", "request", "--need", "cpu=1", "--for", "2m", "--on", "Mistral", "--desk", "Altiplano:Asker")
         lid = lease_id(req.stdout)
         program = [PYTHON, str(w.allowed / "sleepy.py"), "1"]
-        run = w.res("Altiplano", "run", "--lease", lid, "--on", "Mistral", "--", *program)
+        run = w.res("Altiplano", "run", "--lease", lid, "--on", "Mistral", "--", *program, CLAUDE_CODE_SESSION_ID="test-session")
         self.assertIn("and mails Altiplano:Asker when it starts and ends", run.stdout, run.stdout + run.stderr)
         (w.data / "leases" / "Mistral" / "requests" / (lid + ".json")).unlink()
-        run = w.res("Altiplano", "run", "--lease", lid, "--on", "Mistral", "--", *program)
+        run = w.res("Altiplano", "run", "--lease", lid, "--on", "Mistral", "--", *program, CLAUDE_CODE_SESSION_ID="test-session")
         self.assertIn("and mails the lease's desk when it starts and ends", run.stdout, run.stdout + run.stderr)
+        run = w.res("Altiplano", "run", "--lease", lid, "--on", "Mistral", "--", *program, CLAUDE_CODE_SESSION_ID="")
+        self.assertIn("nobody is mailed when it starts and ends", run.stdout, run.stdout + run.stderr)
         w.stop()
 
 

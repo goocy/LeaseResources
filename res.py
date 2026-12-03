@@ -146,6 +146,7 @@ EXIT_ALREADY_RUNNING = 4
 EXIT_STILL_RUNNING = 75                                # `res run --wait` / `res wait` stopped for a notice; the job runs on
 ATTENTION_EVENTS = ["overrun", "duration", "stall"]    # notices that end the waiting while the job keeps running
 END_EVENTS = ["finished", "failed", "lost", "start-failed", "refused"]      # notices after which nothing more comes
+FAILURE_EVENTS = ["failed", "lost", "start-failed", "refused"]  # a program's lease (no session): the user is notified
 ACTIVE = ["granted", "starting", "running"]            # states whose need counts against capacity
 OPEN = ["requested", "queued"] + ACTIVE
 ENDED = ["finished", "failed", "lost", "expired", "released", "killed", "refused"]
@@ -587,6 +588,18 @@ def human_duration(seconds) -> str:
 
 def describe_need(need: dict) -> str:
     return ", ".join(d + " " + human(v, kind_of(d)) for d, v in sorted(need.items()))
+
+
+def stall_record(notices: dict):
+    """A lease's stall record, or None before its first stall: since 2026-12-03 {at, log_bytes, stalled, count, sent,
+    rearmed}, kept for the lease's life (count: stalls seen, sent: how many of them were a notice). A record of the code
+    before that date, {at, log_bytes}, existed only while the job was stalled, and is taken up as one stall that was
+    sent."""
+    stall = notices.get("stall")
+    if stall is not None and "stalled" not in stall:
+        assert sorted(stall) == ["at", "log_bytes"], stall
+        stall.update(stalled=True, count=1, sent=1, rearmed=False)
+    return stall
 
 
 # ---------------------------------------------------------------- processes
@@ -1735,9 +1748,14 @@ def cmd_run(args, config: dict) -> None:
         print("History: " + history_note(history, float(lease.get("duration", 0))))
     if not local_start:
         where = "on " + target + " " if target != here else ""
+        # The lease record and a request still in the target's inbox name the session; another machine's report does
+        # not, and then the requester is taken to be this caller, as a session or program runs what it requested.
+        program = not (lease["session"] if "session" in lease else os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+        told = (" It names no Claude session (a program requested it), so nobody is mailed when it starts and ends; a"
+                " failure is a desktop notification on " + target + "." if program else
+                ", and mails " + (lease.get("desk") or "the lease's desk") + " when it starts and ends.")
         print("Run order written; the dispatcher " + where + "starts it when the lease is granted (now: " + str(state)
-              + ")" + ("." if waiting else ", and mails " + (lease.get("desk") or "the lease's desk") + " when it starts and ends.")
-              + "\n  " + str(path))
+              + ")" + ("." if waiting else told) + "\n  " + str(path))
         if waiting:
             wait_on(target, args.lease, config, lease.get("desk", ""))
         return
@@ -1757,6 +1775,11 @@ def cmd_run(args, config: dict) -> None:
         raise SystemExit("The runner did not report within 10 s; see " + str(run_path))
     log_path = side_path(target, args.lease, ".log")
     print("Started " + args.lease + " detached: pid " + str(run["pid"]) + ", log " + str(log_path))
+    if not waiting and not lease["session"]:
+        print("This lease names no Claude session (a program requested it), so the dispatcher mails nobody: it logs the"
+              " job's end, stalls and overruns, and shows the user a desktop notification if the job fails. To be told"
+              " here, run with --wait, or `" + res_command() + " wait " + args.lease + "`.")
+        return
     if not waiting:
         print("The dispatcher mails " + lease.get("desk", "") + " when it ends, stalls, overruns or runs past "
               + human_duration(lease.get("duration")) + ". No need to poll.")
@@ -2304,7 +2327,19 @@ class Dispatcher:
                 return
             except OSError as exc:
                 log(self.machine, "WARN cannot write a notice for the waiter of " + ident + ", mailing it: " + str(exc))
-        send_mail(self.config, self.machine, desk, subject, body + footer, session)
+        self.deliver(desk, session, subject, body + footer, event)
+
+    def deliver(self, desk: str, session: str, subject: str, text: str, event: str) -> None:
+        """Mail a notice that no waiter takes. A lease that names no requesting session was requested by a program, not
+        by a Claude session, and mail without --for-session opened a new session per notice (a batch program on Mistral,
+        2026-11-20 to 11-22: 12 sessions, each ending with nothing to do). Since 2026-12-03 such a notice is only
+        logged, and a failure is also a desktop notification to the user."""
+        if session:
+            send_mail(self.config, self.machine, desk, subject, text, session)
+            return
+        log(self.machine, "not mailed, the lease names no requesting session (a program's): " + subject)
+        if event in FAILURE_EVENTS:
+            notify(self.config, self.machine, "LeaseResources: " + subject, text.splitlines()[0])
 
     def flush_notices(self) -> None:
         """Mail the notices that were written for an attached waiter which is gone without having taken them. What is
@@ -2345,8 +2380,8 @@ class Dispatcher:
                 notice = read_json(path)
                 if notice.get("subject"):
                     log(self.machine, "the waiter of " + folder.name + " is gone; mailing its notice: " + notice["subject"])
-                    send_mail(self.config, self.machine, notice["desk"], notice["subject"],
-                              str(notice.get("body", "")) + str(notice.get("footer", "")), notice.get("session") or "")
+                    self.deliver(notice["desk"], notice["session"], notice["subject"],
+                                 str(notice.get("body", "")) + str(notice.get("footer", "")), notice["event"])
                 self.drop(path)
             if waiter is None:
                 try:
@@ -2528,7 +2563,8 @@ class Dispatcher:
         self.save(lease)
         log(self.machine, "request " + lease["id"] + " from " + lease.get("desk", "?") + ": " + lease["state"] + " - " + lease.get("answer", ""))
         if lease.get("from_machine") != self.machine:
-            self.mail(lease, "Lease " + lease["id"] + " on " + self.machine + ": " + lease["state"], self.answer_body(lease), "answer")
+            self.mail(lease, "Lease " + lease["id"] + " on " + self.machine + ": " + lease["state"], self.answer_body(lease),
+                      "refused" if lease["state"] == "refused" else "answer")
 
     def grant(self, lease: dict, notes=None) -> None:
         lease["state"] = "granted"
@@ -2677,6 +2713,9 @@ class Dispatcher:
                 else:
                     parts.append("more resources refused for now (" + text + "; leased counts the other leases, this is"
                                  + " the new total asked); the lease keeps " + describe_need(lease.get("need", {})))
+            stall = stall_record(lease.get("notices") or {})
+            if stall is not None:
+                stall["rearmed"] = True             # the owner has acted on the lease: its next stall is mailed again
             answer = ident + ": " + "; ".join(parts)
             lease["last_extend"] = {"asked": ask.get("asked"), "answer": answer, "at": now_iso()}
             self.save(lease)
@@ -2867,21 +2906,41 @@ class Dispatcher:
                 size = log_path.stat().st_size
             except OSError:
                 size = 0
-            last_size, since = self.log_sizes.get(ident, (-1, time.monotonic()))
+            # The stall notice goes out once per lease, and again only after an extension re-arms it. Until 2026-12-03 it
+            # was re-armed whenever the log grew, so a slow download that wrote a line every 30 to 60 minutes mailed its
+            # session 40 times (L261121-023351687-Mistral). Later stalls and resumes are logged and counted in the
+            # lease's stall record, and the finish notice gives their count.
+            stall = stall_record(notices)
+            if ident not in self.log_sizes:
+                # First sight since this dispatcher started (a restart onto new code, say): quiet time counts from now,
+                # and a stalled job has resumed only if its log differs from the size at its last stall.
+                self.log_sizes[ident] = (size, time.monotonic())
+                last_size, since = (size if stall is None else stall["log_bytes"]), time.monotonic()
+            else:
+                last_size, since = self.log_sizes[ident]
             if size != last_size:
                 self.log_sizes[ident] = (size, time.monotonic())
-                if "stall" in notices:
-                    notices.pop("stall")
+                if stall is not None and stall["stalled"]:
+                    stall["stalled"] = False
                     changed = True
-            elif time.monotonic() - since > stall_seconds and "stall" not in notices:
-                notices["stall"] = {"at": now_iso(), "log_bytes": size}
+                    log(self.machine, "resumed " + ident + " after " + human_duration(time.monotonic() - since))
+            elif time.monotonic() - since > stall_seconds and (stall is None or not stall["stalled"]):
+                count = 1 if stall is None else stall["count"] + 1
+                if stall is None or stall["rearmed"]:
+                    notices["stall"] = {"at": now_iso(), "log_bytes": size, "stalled": True, "count": count,
+                                        "sent": 1 if stall is None else stall["sent"] + 1, "rearmed": False}
+                    log(self.machine, "stalled " + ident)
+                    self.mail(lease, "Leased job " + ident + " looks stalled",
+                              "The leased job " + ident + " on " + self.machine + " has written no output for "
+                              + human_duration(time.monotonic() - since) + ". It keeps running; nothing is killed.\nPid "
+                              + str(run.get("pid")) + ", measured now: " + describe_need(measured) + "\nLog tail ("
+                              + str(log_path) + "):\n\n" + tail(log_path, 10) + "\n\nThis notice comes once: if the job"
+                              + " writes more and then stalls again, that is logged and counted in its end notice"
+                              + " instead, unless the lease was extended in between.", "stall")
+                else:
+                    stall.update(stalled=True, count=count, log_bytes=size)
+                    log(self.machine, "stalled again " + ident + " (stall " + str(count) + ", no notice)")
                 changed = True
-                log(self.machine, "stalled " + ident)
-                self.mail(lease, "Leased job " + ident + " looks stalled",
-                          "The leased job " + ident + " on " + self.machine + " has written no output for "
-                          + human_duration(time.monotonic() - since) + ". It keeps running; nothing is killed.\nPid "
-                          + str(run.get("pid")) + ", measured now: " + describe_need(measured) + "\nLog tail ("
-                          + str(log_path) + "):\n\n" + tail(log_path, 10), "stall")
             if changed or time.monotonic() - self.last_written.get(ident, 0) > 60:
                 self.save(lease)
                 self.last_written[ident] = time.monotonic()
@@ -2939,9 +2998,13 @@ class Dispatcher:
         else:
             head = ("The leased job " + ident + " on " + self.machine + " " + ("finished" if state == "finished" else "FAILED")
                     + " with exit code " + str(run.get("exit")) + " after " + human_duration(seconds) + ".")
+        stall = stall_record(lease.get("notices") or {})
+        stalls = ("" if stall is None else "\nStalls: no output for " + human_duration(60 * num(self.config, "stall_minutes", 30))
+                  + " or more, " + str(stall["count"]) + (" time" if stall["count"] == 1 else " times")
+                  + ("" if stall["count"] == 1 else ", " + str(stall["sent"]) + " of them as a notice, the others only logged"))
         body = (head + "\n\nCommand: " + " ".join(run.get("argv") or lease.get("run_argv") or []) + "\nWorking folder: "
                 + str(run.get("cwd") or lease.get("run_cwd") or "") + "\nLog: " + str(log_path) + "\nPeak use vs declared: "
-                + (compare or "n/a") + ("\nEarlier runs: " + previous if previous else "")
+                + (compare or "n/a") + stalls + ("\nEarlier runs: " + previous if previous else "")
                 + "\n\nLast " + str(int(num(self.config, "log_tail_lines", 30))) + " lines of the log:\n\n```\n"
                 + tail(log_path, int(num(self.config, "log_tail_lines", 30))) + "\n```")
         self.mail(lease, "Leased job " + ident + " " + state + " on " + self.machine, body, state)
